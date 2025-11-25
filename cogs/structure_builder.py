@@ -27,7 +27,6 @@ class StructureBuilder(commands.Cog):
                 overwrites = {
                     guild.default_role: discord.PermissionOverwrite(read_messages=False),
                     guild.me: discord.PermissionOverwrite(read_messages=True)
-                    # We will add staff roles later or user needs to configure them
                 }
                 cat_applications = await guild.create_category("🎫｜APLICAÇÕES", overwrites=overwrites)
 
@@ -38,27 +37,22 @@ class StructureBuilder(commands.Cog):
                 chan_register = await guild.create_text_channel("🛡️｜registro", category=cat_recruitment)
 
             # Logs Channel
-            # Ideally this should be in a Staff category, but for now we put it in Recruitment or create a new one?
-            # Prompt says "Canal 📜｜logs-recrutamento". Let's put it in Applications category for privacy.
             chan_logs = discord.utils.get(guild.text_channels, name="📜｜logs-recrutamento", category=cat_applications)
             if not chan_logs:
                 chan_logs = await guild.create_text_channel("📜｜logs-recrutamento", category=cat_applications)
 
-            # 3. Save to DB
-            # We need to upsert into server_configs
-            data = {
-                "server_id": guild.id,
-                "category_tickets": cat_applications.id,
-                "channel_commands": chan_register.id, # Using register channel as commands channel for now
-                "channel_logs": chan_logs.id
-            }
-            
-            # Check if config exists
-            existing = self.bot.supabase.table("server_configs").select("server_id").eq("server_id", guild.id).execute()
-            if not existing.data:
-                self.bot.supabase.table("server_configs").insert(data).execute()
-            else:
-                self.bot.supabase.table("server_configs").update(data).eq("server_id", guild.id).execute()
+            # 3. Save to DB (AsyncPG)
+            # Upsert logic in SQL
+            query = """
+                INSERT INTO server_configs (server_id, category_tickets, channel_commands, channel_logs)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (server_id) 
+                DO UPDATE SET 
+                    category_tickets = EXCLUDED.category_tickets,
+                    channel_commands = EXCLUDED.channel_commands,
+                    channel_logs = EXCLUDED.channel_logs;
+            """
+            await self.bot.pool.execute(query, guild.id, cat_applications.id, chan_register.id, chan_logs.id)
 
             await interaction.followup.send(
                 f"Estrutura construída com sucesso!\n"
@@ -88,23 +82,15 @@ class StructureBuilder(commands.Cog):
             return
 
         try:
-            data = {
-                "server_id": interaction.guild.id,
-                "server_mode": modo.value,
-                "albion_alliance_id": alliance_id
-            }
-            
-            # Upsert config
-            # Check if exists first to avoid overwriting other fields if we used simple upsert without fetching, 
-            # but upsert in supabase usually merges if we don't specify otherwise? 
-            # Actually supabase-py upsert replaces the row if primary key matches unless we handle it carefully.
-            # To be safe and keep other fields (like channel IDs), we should update if exists, or insert if not.
-            
-            existing = self.bot.supabase.table("server_configs").select("*").eq("server_id", interaction.guild.id).execute()
-            if existing.data:
-                self.bot.supabase.table("server_configs").update(data).eq("server_id", interaction.guild.id).execute()
-            else:
-                self.bot.supabase.table("server_configs").insert(data).execute()
+            query = """
+                INSERT INTO server_configs (server_id, server_mode, albion_alliance_id)
+                VALUES ($1, $2, $3)
+                ON CONFLICT (server_id)
+                DO UPDATE SET
+                    server_mode = EXCLUDED.server_mode,
+                    albion_alliance_id = EXCLUDED.albion_alliance_id;
+            """
+            await self.bot.pool.execute(query, interaction.guild.id, modo.value, alliance_id)
 
             msg = f"✅ Modo configurado para **{modo.name}**."
             if alliance_id:

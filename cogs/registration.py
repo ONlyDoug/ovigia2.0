@@ -20,16 +20,16 @@ class RegistrationView(discord.ui.View):
         await self.handle_rejection(interaction)
 
     async def handle_approval(self, interaction: discord.Interaction):
-        # 1. Validate permissions (Staff only)
-        # We need to fetch the staff roles from config
-        config = self.bot.supabase.table("server_configs").select("*").eq("server_id", interaction.guild.id).execute()
-        if not config.data:
+        # 1. Validate permissions
+        query = "SELECT * FROM server_configs WHERE server_id = $1"
+        config = await self.bot.pool.fetchrow(query, interaction.guild.id)
+        
+        if not config:
             await interaction.response.send_message("Configuração do servidor não encontrada.", ephemeral=True)
             return
         
-        cfg = config.data[0]
-        admin_role_id = cfg.get('admin_role_id')
-        support_role_id = cfg.get('support_role_id')
+        admin_role_id = config['admin_role_id']
+        support_role_id = config['support_role_id']
         
         user_roles = [r.id for r in interaction.user.roles]
         if not (admin_role_id in user_roles or support_role_id in user_roles or interaction.user.guild_permissions.administrator):
@@ -40,8 +40,8 @@ class RegistrationView(discord.ui.View):
 
         try:
             # 2. Assign Member Role / Remove Guest Role
-            member_role_id = cfg.get('member_role_id')
-            guest_role_id = cfg.get('guest_role_id')
+            member_role_id = config['member_role_id']
+            guest_role_id = config['guest_role_id']
             
             target_member = interaction.guild.get_member(self.user_id)
             if target_member:
@@ -56,28 +56,17 @@ class RegistrationView(discord.ui.View):
                         await target_member.remove_roles(role)
 
                 # 3. Change Nickname
-                # We need a tag. Let's assume [MEMBER] or fetch from guild config if possible.
-                # Prompt says: [TAG] IGN. Let's assume a default TAG or just [MEMBER] for now if not specified.
-                # Or maybe we don't put a tag if we don't know it.
-                # Let's try to find a tag from tracked guilds if the user is in one?
-                # For now, just set to IGN as per prompt "Mude o nick para [TAG] IGN" implies we need a tag.
-                # I'll use a placeholder [TAG] or maybe the guild tag if they are in a tracked guild.
-                # Let's just use the IGN for now to be safe, or "[NEW] IGN".
-                # Wait, prompt says: "Mude o nick para [TAG] IGN".
-                # I will try to get the tag from the user's guild if they are in one of the tracked guilds.
-                
-                # Fetch application to get guild name/id if needed, but we have IGN.
-                # Let's just set it to IGN for now to avoid errors, or "[Albion] IGN".
                 try:
                     await target_member.edit(nick=f"{self.ign}")
                 except discord.Forbidden:
                     await interaction.followup.send("Não foi possível alterar o apelido (Permissões Insuficientes).", ephemeral=True)
 
             # 4. Update DB
-            self.bot.supabase.table("applications").update({"status": "APPROVED"}).eq("ticket_channel_id", interaction.channel.id).execute()
+            update_query = "UPDATE applications SET status = 'APPROVED' WHERE ticket_channel_id = $1"
+            await self.bot.pool.execute(update_query, interaction.channel.id)
             
             # 5. Log
-            log_channel_id = cfg.get('channel_logs')
+            log_channel_id = config['channel_logs']
             if log_channel_id:
                 log_channel = interaction.guild.get_channel(log_channel_id)
                 if log_channel:
@@ -91,12 +80,13 @@ class RegistrationView(discord.ui.View):
 
     async def handle_rejection(self, interaction: discord.Interaction):
         # Validate permissions
-        config = self.bot.supabase.table("server_configs").select("*").eq("server_id", interaction.guild.id).execute()
-        if not config.data:
+        query = "SELECT * FROM server_configs WHERE server_id = $1"
+        config = await self.bot.pool.fetchrow(query, interaction.guild.id)
+        if not config:
             return
-        cfg = config.data[0]
-        admin_role_id = cfg.get('admin_role_id')
-        support_role_id = cfg.get('support_role_id')
+        
+        admin_role_id = config['admin_role_id']
+        support_role_id = config['support_role_id']
         
         user_roles = [r.id for r in interaction.user.roles]
         if not (admin_role_id in user_roles or support_role_id in user_roles or interaction.user.guild_permissions.administrator):
@@ -106,10 +96,11 @@ class RegistrationView(discord.ui.View):
         await interaction.response.defer()
         try:
             # 1. Update DB
-            self.bot.supabase.table("applications").update({"status": "REJECTED"}).eq("ticket_channel_id", interaction.channel.id).execute()
+            update_query = "UPDATE applications SET status = 'REJECTED' WHERE ticket_channel_id = $1"
+            await self.bot.pool.execute(update_query, interaction.channel.id)
             
             # 2. Log
-            log_channel_id = cfg.get('channel_logs')
+            log_channel_id = config['channel_logs']
             if log_channel_id:
                 log_channel = interaction.guild.get_channel(log_channel_id)
                 if log_channel:
@@ -134,8 +125,9 @@ class Registration(commands.Cog):
         try:
             # A. Initial Verification
             # 1. Check Blacklist
-            blacklist = self.bot.supabase.table("blacklist").select("*").eq("server_id", interaction.guild.id).eq("albion_ign", ign).execute()
-            if blacklist.data:
+            blacklist_query = "SELECT * FROM blacklist WHERE server_id = $1 AND albion_ign = $2"
+            blacklist = await self.bot.pool.fetchrow(blacklist_query, interaction.guild.id, ign)
+            if blacklist:
                 await interaction.followup.send(f"🚫 **{ign}** está na lista negra.", ephemeral=True)
                 return
 
@@ -146,18 +138,18 @@ class Registration(commands.Cog):
                 return
 
             # 3. Check Server Mode
-            config = self.bot.supabase.table("server_configs").select("*").eq("server_id", interaction.guild.id).execute()
-            if not config.data:
+            config_query = "SELECT * FROM server_configs WHERE server_id = $1"
+            config = await self.bot.pool.fetchrow(config_query, interaction.guild.id)
+            if not config:
                 await interaction.followup.send("Configuração do servidor não encontrada. Por favor, execute /setup_structure primeiro.", ephemeral=True)
                 return
             
-            cfg = config.data[0]
-            server_mode = cfg.get('server_mode', 'GUILD')
+            server_mode = config.get('server_mode', 'GUILD')
 
             if server_mode == 'GUILD':
-                await self.handle_guild_mode(interaction, cfg, player_data, ign)
+                await self.handle_guild_mode(interaction, config, player_data, ign)
             elif server_mode == 'ALLIANCE':
-                await self.handle_alliance_mode(interaction, cfg, player_data, ign)
+                await self.handle_alliance_mode(interaction, config, player_data, ign)
             else:
                 await interaction.followup.send(f"Modo de servidor desconhecido: {server_mode}", ephemeral=True)
 
@@ -167,17 +159,19 @@ class Registration(commands.Cog):
 
     async def handle_guild_mode(self, interaction: discord.Interaction, config, player_data, ign):
         # 1. Check for existing OPEN tickets
-        existing_apps = self.bot.supabase.table("applications").select("*").eq("discord_user_id", interaction.user.id).eq("status", "OPEN").execute()
-        if existing_apps.data:
+        app_query = "SELECT * FROM applications WHERE discord_user_id = $1 AND status = 'OPEN'"
+        existing_app = await self.bot.pool.fetchrow(app_query, interaction.user.id)
+        
+        if existing_app:
             # Check if channel still exists
-            ticket_id = existing_apps.data[0]['ticket_channel_id']
+            ticket_id = existing_app['ticket_channel_id']
             channel = interaction.guild.get_channel(ticket_id)
             if channel:
                 await interaction.followup.send(f"Você já tem um ticket aberto: {channel.mention}", ephemeral=True)
                 return
             else:
                 # Cleanup invalid entry
-                self.bot.supabase.table("applications").update({"status": "CLOSED"}).eq("id", existing_apps.data[0]['id']).execute()
+                await self.bot.pool.execute("UPDATE applications SET status = 'CLOSED' WHERE id = $1", existing_app['id'])
 
         # 2. Create Ticket Channel
         category_id = config.get('category_tickets')
@@ -212,49 +206,35 @@ class Registration(commands.Cog):
 
         # 3. Populate Ticket
         embed = discord.Embed(title=f"Aplicação: {ign}", color=discord.Color.gold())
-        embed.set_thumbnail(url="https://render.albiononline.com/v1/spell/SWORD_MORGANA_Q1.png") # Placeholder or generic icon
-        # Albion API doesn't give direct char image easily without more complex calls, so we skip or use generic.
+        embed.set_thumbnail(url="https://render.albiononline.com/v1/spell/SWORD_MORGANA_Q1.png") 
         
         embed.add_field(name="Guilda", value=player_data.get('GuildName', 'Nenhuma'), inline=True)
         embed.add_field(name="Aliança", value=player_data.get('AllianceName', 'Nenhuma'), inline=True)
         embed.add_field(name="Fama Total", value=f"{player_data.get('KillFame', 0) + player_data.get('LifetimeStatistics', {}).get('PvE', {}).get('Total', 0):,}", inline=False)
-        # Note: Search endpoint structure is different from stats endpoint.
-        # Search endpoint usually gives: Name, GuildName, AllianceName, Id, KillFame, DeathFame, FameRatio
-        # It does NOT give detailed PvE fame usually.
-        # We might need to fetch detailed stats if we want PvE fame specifically.
-        # For now, let's use what we have or fetch details.
         
-        # Fetching detailed stats for better accuracy
+        # Fetching detailed stats
         detailed_stats = await self.albion_api.get_player_stats(player_data['Id'])
         if detailed_stats:
             pve_total = detailed_stats.get('LifetimeStatistics', {}).get('PvE', {}).get('Total', 0)
             pvp_total = detailed_stats.get('KillFame', 0)
-            total_fame = pve_total + pvp_total + detailed_stats.get('CraftingFame', 0) + detailed_stats.get('GatheringFame', 0) # Approx
+            total_fame = pve_total + pvp_total + detailed_stats.get('CraftingFame', 0) + detailed_stats.get('GatheringFame', 0)
             
             embed.add_field(name="Fama PvE", value=f"{pve_total:,}", inline=True)
             embed.add_field(name="Fama PvP", value=f"{pvp_total:,}", inline=True)
         else:
-            # Fallback
             pve_total = 0
             pvp_total = player_data.get('KillFame', 0)
-            total_fame = 0 # Unknown without detail
+            total_fame = 0
 
         view = RegistrationView(self.bot, interaction.user.id, ign)
         await ticket_channel.send(content=f"Olá {interaction.user.mention}, um oficial irá atendê-lo em breve.", embed=embed, view=view)
 
         # 4. Save to DB
-        app_data = {
-            "server_id": interaction.guild.id,
-            "discord_user_id": interaction.user.id,
-            "albion_ign": ign,
-            "ticket_channel_id": ticket_channel.id,
-            "total_fame": total_fame,
-            "pve_fame": pve_total,
-            "pvp_fame": pvp_total,
-            "guild_name_at_time": player_data.get('GuildName'),
-            "status": "OPEN"
-        }
-        self.bot.supabase.table("applications").insert(app_data).execute()
+        insert_query = """
+            INSERT INTO applications (server_id, discord_user_id, albion_ign, ticket_channel_id, total_fame, pve_fame, pvp_fame, guild_name_at_time, status)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'OPEN')
+        """
+        await self.bot.pool.execute(insert_query, interaction.guild.id, interaction.user.id, ign, ticket_channel.id, total_fame, pve_total, pvp_total, player_data.get('GuildName'))
 
         await interaction.followup.send(f"Ticket criado: {ticket_channel.mention}", ephemeral=True)
 
@@ -275,9 +255,6 @@ class Registration(commands.Cog):
                     except:
                         pass
                     await interaction.followup.send(f"✅ Bem-vindo! Você foi verificado como membro da aliança.", ephemeral=True)
-                    
-                    # Log
-                    # ... (logging logic)
             else:
                 await interaction.followup.send("Cargo de membro da aliança não configurado.", ephemeral=True)
         else:

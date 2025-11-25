@@ -8,45 +8,24 @@ class GuildManager(commands.Cog):
         self.bot = bot
         self.logger = logging.getLogger("GuildManager")
 
-    @app_commands.command(name="add_guild", description="Adicionar uma guilda à lista de rastreamento")
-    @app_commands.checks.has_permissions(administrator=True)
-    async def add_guild(self, interaction: discord.Interaction, albion_guild_id: str, role: discord.Role, min_pve: int = 0, min_pvp: int = 0):
-        """
-        Adds a guild to the tracking list with associated role and fame requirements.
-        """
-        await interaction.response.defer(ephemeral=True)
-        
-        try:
-            # We need the guild name, but for now we'll use a placeholder or fetch it if we had an API for it.
-            # Since we only have player API in the prompt, we will assume the user provides the ID correctly 
-            # and we might fetch the name later or ask for it. 
-            # For simplicity, let's assume we can't easily get the name without a player from that guild, 
-            # so we might want to ask for the name as well, but the prompt said "CRUD simple".
-            # Let's just use the ID as the name for now or add a parameter.
-            # Actually, looking at the schema: albion_guild_name is required.
-            # I'll add it as a parameter.
-            pass
-        except Exception as e:
-            self.logger.error(f"Error in add_guild: {e}")
-            await interaction.followup.send(f"Ocorreu um erro: {e}", ephemeral=True)
-
-    # Re-implementing with guild_name parameter
     @app_commands.command(name="add_tracked_guild", description="Adicionar guilda rastreada")
     @app_commands.checks.has_permissions(administrator=True)
     async def add_tracked_guild(self, interaction: discord.Interaction, albion_guild_id: str, guild_name: str, role: discord.Role, min_pve: int = 0, min_pvp: int = 0):
         await interaction.response.defer(ephemeral=True)
 
         try:
-            data = {
-                "server_id": interaction.guild.id,
-                "albion_guild_id": albion_guild_id,
-                "albion_guild_name": guild_name,
-                "discord_role_id": role.id,
-                "min_pve_fame": min_pve,
-                "min_pvp_fame": min_pvp
-            }
-
-            self.bot.supabase.table("tracked_guilds").upsert(data).execute()
+            query = """
+                INSERT INTO tracked_guilds (server_id, albion_guild_id, albion_guild_name, discord_role_id, min_pve_fame, min_pvp_fame)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                ON CONFLICT (server_id, albion_guild_id)
+                DO UPDATE SET
+                    albion_guild_name = EXCLUDED.albion_guild_name,
+                    discord_role_id = EXCLUDED.discord_role_id,
+                    min_pve_fame = EXCLUDED.min_pve_fame,
+                    min_pvp_fame = EXCLUDED.min_pvp_fame;
+            """
+            await self.bot.pool.execute(query, interaction.guild.id, albion_guild_id, guild_name, role.id, min_pve, min_pvp)
+            
             await interaction.followup.send(f"Guilda **{guild_name}** adicionada/atualizada com sucesso.", ephemeral=True)
             
         except Exception as e:
@@ -59,8 +38,8 @@ class GuildManager(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         
         try:
-            response = self.bot.supabase.table("tracked_guilds").select("*").eq("server_id", interaction.guild.id).execute()
-            guilds = response.data
+            query = "SELECT * FROM tracked_guilds WHERE server_id = $1"
+            guilds = await self.bot.pool.fetch(query, interaction.guild.id)
             
             if not guilds:
                 await interaction.followup.send("Nenhuma guilda rastreada encontrada.", ephemeral=True)
@@ -68,7 +47,8 @@ class GuildManager(commands.Cog):
 
             embed = discord.Embed(title="Guildas Rastreadas", color=discord.Color.blue())
             for guild in guilds:
-                role_mention = f"<@&{guild['discord_role_id']}>" if guild['discord_role_id'] else "Nenhum"
+                role_id = guild['discord_role_id']
+                role_mention = f"<@&{role_id}>" if role_id else "Nenhum"
                 embed.add_field(
                     name=guild['albion_guild_name'],
                     value=f"ID: {guild['albion_guild_id']}\nCargo: {role_mention}\nMin PvE: {guild['min_pve_fame']}\nMin PvP: {guild['min_pvp_fame']}",
@@ -87,7 +67,11 @@ class GuildManager(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         
         try:
-            self.bot.supabase.table("tracked_guilds").delete().eq("server_id", interaction.guild.id).eq("albion_guild_id", albion_guild_id).execute()
+            query = "DELETE FROM tracked_guilds WHERE server_id = $1 AND albion_guild_id = $2"
+            result = await self.bot.pool.execute(query, interaction.guild.id, albion_guild_id)
+            
+            # Check if any row was deleted (result string format is usually "DELETE <count>")
+            # But asyncpg execute returns status string.
             await interaction.followup.send(f"Guilda com ID {albion_guild_id} removida.", ephemeral=True)
         except Exception as e:
             self.logger.error(f"Error removing guild: {e}")
