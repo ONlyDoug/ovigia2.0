@@ -1,0 +1,4 @@
+discord.py
+supabase
+aiohttp
+python-dotenv
